@@ -130,7 +130,8 @@ class BasePlaylist(list):
     def skip_current(self):
         # A user skip. Most modes don't care (next() already advances);
         # single-loop overrides this to break out of the loop for one step.
-        pass
+        with self.playlist_lock:
+            self._stay_once = False
 
     def find(self, id):
         with self.playlist_lock:
@@ -360,6 +361,7 @@ class OneshotPlaylist(BasePlaylist):
 
             if self.current_index == -1:
                 self.current_index = 0
+                self._stay_once = True
 
             return self[self.current_index]
 
@@ -387,6 +389,7 @@ class OneshotPlaylist(BasePlaylist):
                 if self.current_index != -1:
                     super().__delitem__(self.current_index)
                     if len(self) == 0:
+                        self.current_index = -1
                         return False
                 else:
                     self.current_index = 0
@@ -482,6 +485,7 @@ class SingleLoopPlaylist(BasePlaylist):
 
     def skip_current(self):
         with self.playlist_lock:
+            self._stay_once = False
             self._advance_once = True
 
     def next(self):
