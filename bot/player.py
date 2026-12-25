@@ -9,6 +9,7 @@ import time
 import variables as var
 from constants import tr_cli as tr
 from media import lyrics, sponsorblock
+from media.cache import ItemNotCachedError
 from media.item import ValidationFailedError, PreparationFailedError
 
 
@@ -336,6 +337,8 @@ class PlayerMixin:
                 self.send_channel_msg(e.msg)
                 var.playlist.remove_by_id(next.id)
                 var.cache.free_and_delete(next.id)
+            except ItemNotCachedError:
+                var.playlist.remove_by_id(next.id)
 
         self._prefetch_upcoming()
 
@@ -360,8 +363,11 @@ class PlayerMixin:
                 self.send_channel_msg(e.msg)
                 var.playlist.remove_by_id(wrapper.id)
                 var.cache.free_and_delete(wrapper.id)
+            except ItemNotCachedError:
+                var.playlist.remove_by_id(wrapper.id)
 
     def async_download(self, item):
+        description = item.format_debug_string()
         # Guard against the same item being downloaded twice concurrently:
         # otherwise a second call would spawn another progress-reporter thread
         # and every download message would appear twice in chat.
@@ -373,15 +379,24 @@ class PlayerMixin:
 
         th = threading.Thread(
             target=self._download, name="Prepare-" + item.id[:7], args=(item,))
-        self.log.info(f"bot: start preparing item in thread: {item.format_debug_string()}")
+        self.log.info(f"bot: start preparing item in thread: {description}")
         th.daemon = True
-        th.start()
+        try:
+            th.start()
+        except RuntimeError:
+            self.log.exception("bot: could not start the download thread for %s", item.id[:7])
+            with self._download_lock:
+                self._active_downloads.discard(item.id)
+            return None
         # Announce progress in chat for downloads slow enough to matter.
         reporter = threading.Thread(
             target=self._download_progress_reporter,
             name="Progress-" + item.id[:7], args=(item,))
         reporter.daemon = True
-        reporter.start()
+        try:
+            reporter.start()
+        except RuntimeError:
+            self.log.warning("bot: could not start the progress reporter for %s", item.id[:7])
         return th
 
     def start_download(self, item):
@@ -739,9 +754,10 @@ class PlayerMixin:
             # I get raw from ffmpeg thread
             # move playhead forward
             self._loop_status = 'Reading raw'
-            if self.song_start_at == -1:
-                self.song_start_at = time.time() - self.playhead
-            self.playhead = time.time() - self.song_start_at
+            if not self.on_interrupting:
+                if self.song_start_at == -1:
+                    self.song_start_at = time.time() - self.playhead
+                self.playhead = time.time() - self.song_start_at
 
             if not self.on_interrupting and self._sponsorblock_skip():
                 return
@@ -780,105 +796,119 @@ class PlayerMixin:
         else:
             time.sleep(0.1)
 
-        if not self.is_pause and not raw_music:
-            # bot is not paused, but the ffmpeg thread produced no audio: the
-            # song finished, the bot just resumed from pause, or ffmpeg died.
-            ffmpeg_rc = None
-            if self.thread:
-                try:
+        if self.is_pause or raw_music:
+            return
+        if not self._switch_lock.acquire(blocking=False):
+            return
+        try:
+            self._after_silence()
+        finally:
+            self._switch_lock.release()
+
+    def _after_silence(self):
+        # bot is not paused, but the ffmpeg thread produced no audio: the
+        # song finished, the bot just resumed from pause, or ffmpeg died.
+        ffmpeg_rc = None
+        if self.thread:
+            try:
+                if self.on_interrupting:
+                    self.thread.kill()
+                else:
                     ffmpeg_rc = self.thread.wait(timeout=1)
+            except Exception:
+                # Still running (e.g. an interrupt that didn't go through the
+                # fadeout branch). We force-kill it ourselves, so this is not
+                # a decode failure - leave ffmpeg_rc as None so it isn't
+                # mistaken for a bad codec (Windows kill() returns 1, not -9).
+                try:
+                    self.thread.kill()
                 except Exception:
-                    # Still running (e.g. an interrupt that didn't go through the
-                    # fadeout branch). We force-kill it ourselves, so this is not
-                    # a decode failure - leave ffmpeg_rc as None so it isn't
-                    # mistaken for a bad codec (Windows kill() returns 1, not -9).
-                    try:
-                        self.thread.kill()
-                    except Exception:
-                        pass
-            self.thread = None
-            self.on_interrupting = False
+                    pass
+        self.thread = None
+        self.on_interrupting = False
 
-            # Stream-while-downloading: if ffmpeg exited while the current
-            # item is still downloading, wait for more data instead of
-            # advancing (or misreading the early EOF as a decode failure).
-            if ffmpeg_rc is not None and self._stream_rewait(ffmpeg_rc):
-                self.last_ffmpeg_err = ""
-                return
+        # Stream-while-downloading: if ffmpeg exited while the current
+        # item is still downloading, wait for more data instead of
+        # advancing (or misreading the early EOF as a decode failure).
+        if ffmpeg_rc is not None and self._stream_rewait(ffmpeg_rc):
+            self.last_ffmpeg_err = ""
+            return
 
-            # A live stream dying mid-play (segment URL expired, network
-            # hiccup) is not a bad file: re-resolve the stream URL and
-            # relaunch, up to a few consecutive dead starts in a row.
-            if ffmpeg_rc is not None and ffmpeg_rc not in (-9, -15) \
-                    and self._livestream_retry(ffmpeg_rc):
-                return
+        # A live stream dying mid-play (segment URL expired, network
+        # hiccup) is not a bad file: re-resolve the stream URL and
+        # relaunch, up to a few consecutive dead starts in a row.
+        if ffmpeg_rc is not None and ffmpeg_rc not in (-9, -15) \
+                and self._livestream_retry(ffmpeg_rc):
+            return
 
-            # A non-zero ffmpeg exit code that we didn't cause ourselves
-            # (SIGKILL=-9 / SIGTERM=-15) means the track failed to decode - an
-            # unsupported codec, or a corrupt / truncated file.
-            if ffmpeg_rc is not None and ffmpeg_rc not in (0, -9, -15) \
-                    and var.playlist.current_index != -1:
+        # A non-zero ffmpeg exit code that we didn't cause ourselves
+        # (SIGKILL=-9 / SIGTERM=-15) means the track failed to decode - an
+        # unsupported codec, or a corrupt / truncated file.
+        if ffmpeg_rc is not None and ffmpeg_rc not in (0, -9, -15) \
+                and var.playlist.current_index != -1:
+            current = var.playlist.current_item()
+            if current:
+                self.log.error("bot: cannot play music %s (ffmpeg exit %s)",
+                               current.format_debug_string(), ffmpeg_rc)
+                if self.last_ffmpeg_err:
+                    self.log.error("bot: ffmpeg said: %s", self.last_ffmpeg_err)
+                self.send_channel_msg(tr('unable_play', item=current.format_title()))
+                self.drop_from_queue(current.id)
+                var.cache.free_and_delete(current.id)
+        self.last_ffmpeg_err = ""
+
+        # move to the next song.
+        if not self.wait_for_ready:  # if wait_for_ready flag is not true, move to the next song.
+            if var.playlist.next():
                 current = var.playlist.current_item()
-                if current:
-                    self.log.error("bot: cannot play music %s (ffmpeg exit %s)",
-                                   current.format_debug_string(), ffmpeg_rc)
-                    if self.last_ffmpeg_err:
-                        self.log.error("bot: ffmpeg said: %s", self.last_ffmpeg_err)
-                    self.send_channel_msg(tr('unable_play', item=current.format_title()))
+                self._quiet_relaunch = False  # 换了新歌,跳片段留下的静默标记作废
+                self.log.debug(f"bot: next into the song: {current.format_debug_string()}")
+                try:
+                    self.start_download(current)
+                    self.wait_for_ready = True
+
+                    self.song_start_at = -1
+                    self.playhead = 0
+
+                except ValidationFailedError as e:
+                    self.send_channel_msg(e.msg)
                     self.drop_from_queue(current.id)
                     var.cache.free_and_delete(current.id)
-            self.last_ffmpeg_err = ""
-
-            # move to the next song.
-            if not self.wait_for_ready:  # if wait_for_ready flag is not true, move to the next song.
-                if var.playlist.next():
-                    current = var.playlist.current_item()
-                    self._quiet_relaunch = False  # 换了新歌,跳片段留下的静默标记作废
-                    self.log.debug(f"bot: next into the song: {current.format_debug_string()}")
-                    try:
-                        self.start_download(current)
-                        self.wait_for_ready = True
-
-                        self.song_start_at = -1
-                        self.playhead = 0
-
-                    except ValidationFailedError as e:
-                        self.send_channel_msg(e.msg)
-                        self.drop_from_queue(current.id)
-                        var.cache.free_and_delete(current.id)
-                else:
-                    self._loop_status = 'Empty queue'
             else:
-                # if wait_for_ready flag is true, means the pointer is already
-                # pointing to target song. start playing
-                current = var.playlist.current_item()
-                if current:
-                    if current.is_ready():
-                        self.wait_for_ready = False
-                        self.read_pcm_size = 0
-
-                        self.launch_music(current, self.playhead)
-                        self.last_volume_cycle_time = time.time()
-                        self.async_download_next()
-                    elif current.is_failed():
-                        # 先退出等待,drop_from_queue 才知道接下来要 next()
-                        self.wait_for_ready = False
-                        self.drop_from_queue(current.id)
-                    elif self._stream_playable(current):
-                        # enough of the download is on disk: start playing
-                        # from the playhead while yt-dlp keeps writing
-                        self.wait_for_ready = False
-                        self.read_pcm_size = 0
-
-                        self.launch_music(current, self.playhead)
-                        self.last_volume_cycle_time = time.time()
-                        # note: no async_download_next() here - the current
-                        # item is still downloading, don't compete with it
-                    else:
-                        self._loop_status = 'Wait for the next item to be ready'
-                        self._ensure_downloading(current)
-                else:
+                self._loop_status = 'Empty queue'
+        else:
+            # if wait_for_ready flag is true, means the pointer is already
+            # pointing to target song. start playing
+            current = var.playlist.current_item()
+            if current:
+                if current.is_ready():
+                    var.playlist._stay_once = False
                     self.wait_for_ready = False
+                    self.read_pcm_size = 0
+
+                    self.launch_music(current, self.playhead)
+                    self.last_volume_cycle_time = time.time()
+                    self.async_download_next()
+                elif current.is_failed():
+                    # 先退出等待,drop_from_queue 才知道接下来要 next()
+                    self.wait_for_ready = False
+                    self.drop_from_queue(current.id)
+                elif self._stream_playable(current):
+                    # enough of the download is on disk: start playing
+                    # from the playhead while yt-dlp keeps writing
+                    var.playlist._stay_once = False
+                    self.wait_for_ready = False
+                    self.read_pcm_size = 0
+
+                    self.launch_music(current, self.playhead)
+                    self.last_volume_cycle_time = time.time()
+                    # note: no async_download_next() here - the current
+                    # item is still downloading, don't compete with it
+                else:
+                    self._loop_status = 'Wait for the next item to be ready'
+                    self._ensure_downloading(current)
+            else:
+                self.wait_for_ready = False
 
     def volume_cycle(self):
         delta = time.time() - self.last_volume_cycle_time
@@ -968,23 +998,28 @@ class PlayerMixin:
     #      Play Control
     # =======================
 
+    @property
+    def _switch_lock(self):
+        return self.__dict__.setdefault('_switch_mutex', threading.Lock())
+
     def play(self, index=-1, start_at=0):
-        if not self.is_pause:
-            self.interrupt()
-        self._quiet_relaunch = False
+        with self._switch_lock:
+            if not self.is_pause:
+                self.interrupt()
+            self._quiet_relaunch = False
 
-        if index != -1:
-            var.playlist.point_to(index)
+            if index != -1:
+                var.playlist.point_to(index)
 
-        current = var.playlist.current_item()
-        if not current:
-            return
+            current = var.playlist.current_item()
+            if not current:
+                return
 
-        self.start_download(current)
-        self.is_pause = False
-        self.wait_for_ready = True
-        self.song_start_at = -1
-        self.playhead = start_at
+            self.start_download(current)
+            self.is_pause = False
+            self.wait_for_ready = True
+            self.song_start_at = -1
+            self.playhead = start_at
 
     def seek(self, position):
         """跳到当前曲目的 position 秒(网页拖进度条)。暂停中只改位置,恢复播放时从这里开始。
@@ -1044,18 +1079,10 @@ class PlayerMixin:
             self.log.info(f"bot: music paused at {self.playhead:.2f} seconds.")
 
     def resume(self):
+        current = var.playlist.current_item() if var.playlist.current_index != -1 else None
+        if current and current.id == self.pause_at_id:
+            self.wait_for_ready = True
+            self.pause_at_id = ""
+        else:
+            self.playhead = 0
         self.is_pause = False
-        if var.playlist.current_index == -1:
-            var.playlist.next()
-            self.playhead = 0
-            return
-
-        music_wrapper = var.playlist.current_item()
-
-        if not music_wrapper or not music_wrapper.id == self.pause_at_id or \
-                not (music_wrapper.is_ready() or self._stream_playable(music_wrapper)):
-            self.playhead = 0
-            return
-
-        self.wait_for_ready = True
-        self.pause_at_id = ""

@@ -791,8 +791,6 @@ def enqueue(wrappers, mode):
         for item in items:
             var.cache[item.id] = item
         var.playlist.extend(wrappers)
-        # 不走 resume():current_index 为 -1 时它会先 next() 一次,
-        # 主循环再 next() 一次,第一首就被跳过了
         var.bot.is_pause = False
     elif mode == 'next':
         index = var.playlist.current_index + 1
